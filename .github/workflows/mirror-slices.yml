@@ -37,6 +37,14 @@ on:
         description: 'Slices fetched at once (max 20)'
         required: false
         default: '20'
+      title:
+        description: 'Game title - when given, a game_installer.json is written for the slices'
+        required: false
+        default: ''
+      version:
+        description: 'Target version for that manifest (blank for a base pack)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -156,6 +164,41 @@ jobs:
         run: |
           set -Eeuo pipefail
           gh release upload "$TAG" "$NAME" --repo "$GITHUB_REPOSITORY" --clobber
+
+  index:
+    needs: [plan, fetch]
+    if: inputs.title != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stream the slices through tar
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+          VERSION: ${{ inputs.version }}
+          PLAN: ${{ needs.plan.outputs.matrix }}
+        run: |
+          set -Eeuo pipefail
+          python3 - "$PLAN" > urls.txt <<'PY'
+          import json, sys
+          entries = json.loads(sys.argv[1])["include"]
+          entries.sort(key=lambda e: e["index"])
+          print("\n".join(
+              f"https://github.com/{__import__('os').environ['GITHUB_REPOSITORY']}"
+              f"/releases/download/{__import__('os').environ['TAG']}/{e['name']}"
+              for e in entries))
+          PY
+          head -2 urls.txt
+          python3 tools/index_tar.py --title "$TITLE" --version "$VERSION" \
+            --out game_installer.json $(cat urls.txt)
+          python3 - game_installer.json <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          print("members:", len(m["structure"]), "parts:", len(m["archive_parts"]))
+          PY
+          gh release upload "$TAG" game_installer.json --repo "$GITHUB_REPOSITORY" --clobber
 
   manifest:
     needs: [plan, fetch]
