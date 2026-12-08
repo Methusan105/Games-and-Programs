@@ -1,0 +1,102 @@
+name: Pack a release from a zip
+
+# A hosted runner has about 14 GB of disk, so a 139 GiB zip cannot be
+# downloaded, let alone unpacked. This does not unpack it either: a zip is a
+# container of independently compressed members, so the central directory is read
+# from the tail by range, each member is pulled and inflated on its own, and the
+# result is written straight into a tar that is cut into parts and uploaded as it
+# goes. One member and one part exist on disk at any moment.
+#
+# Because the tar is written in order, each member's offset is known as it is
+# written, so game_installer.json is produced in the same pass - the parts are
+# immediately installable, verifiable and one-file-repairable.
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'Zip to pack'
+        required: true
+      tag:
+        description: 'Release tag to publish the parts and manifest to'
+        required: true
+      title:
+        description: 'Game title recorded in the manifest'
+        required: true
+      part_mb:
+        description: 'Part size in MiB (keep under 1900, the asset limit is 2 GiB)'
+        required: false
+        default: '1900'
+      version:
+        description: 'Target version (blank for a base pack)'
+        required: false
+        default: ''
+      workers:
+        description: 'Connections pulling members at once'
+        required: false
+        default: '8'
+      limit:
+        description: 'Stop after this many members (0 = all, for a smoke test)'
+        required: false
+        default: '0'
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make sure the release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -Eeuo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+              --notes "Packed from a zip by the pack-from-zip workflow."
+
+      - name: Pack the zip into tar parts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          URL: ${{ inputs.url }}
+          TITLE: ${{ inputs.title }}
+          TAG: ${{ inputs.tag }}
+          PART_MB: ${{ inputs.part_mb }}
+          VERSION: ${{ inputs.version }}
+          WORKERS: ${{ inputs.workers }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p parts
+          python3 tools/zip_to_tar_parts.py \
+            --url "$URL" \
+            --title "$TITLE" \
+            --out-dir parts \
+            --part-mb "$PART_MB" \
+            --version "$VERSION" \
+            --workers "$WORKERS" \
+            --limit "$LIMIT" \
+            --upload-tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY"
+          ls -l parts
+
+      - name: Publish the manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -Eeuo pipefail
+          python3 - parts/game_installer.json <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          print("members:", len(m["structure"]),
+                "parts:", len(m["archive_parts"]),
+                "bytes:", m["archive_bytes"])
+          PY
+          gh release upload "$TAG" parts/game_installer.json \
+            --repo "$GITHUB_REPOSITORY" --clobber

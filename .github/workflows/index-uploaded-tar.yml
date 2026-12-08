@@ -1,0 +1,86 @@
+name: Index an uploaded tar
+
+# Writes a game_installer.json for an archive that is already on a release,
+# without unpacking it: the parts are streamed through `tar -t --block-number`,
+# which lists every member and the block it starts on. Nothing is written to disk
+# except the manifest, so a 200 GB pack costs network and a little CPU.
+#
+# The parts must be an uncompressed tar (a .tar split into slices). A .tar.gz
+# works too, since tar reads the compression as it goes; rar/7z do not.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag holding the tar parts'
+        required: true
+      prefix:
+        description: 'Asset name prefix of the parts'
+        required: true
+        default: 'game_data.tar.'
+      title:
+        description: 'Game title to record in the manifest'
+        required: true
+      version:
+        description: 'Target version (blank for a base pack)'
+        required: false
+        default: ''
+      output:
+        description: 'Manifest asset name'
+        required: false
+        default: 'game_installer.json'
+
+permissions:
+  contents: write
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Collect the parts in order
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          PREFIX: ${{ inputs.prefix }}
+        run: |
+          set -Eeuo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' | grep "^${PREFIX}" | sort > parts.txt
+          if [ ! -s parts.txt ]; then
+            echo "::error::no assets begin with $PREFIX on $TAG"
+            exit 1
+          fi
+          wc -l < parts.txt | xargs echo "parts:"
+          while read -r name; do
+            printf 'https://github.com/%s/releases/download/%s/%s\n' \
+              "$GITHUB_REPOSITORY" "$TAG" "$name"
+          done < parts.txt > urls.txt
+          head -3 urls.txt
+
+      - name: Stream them through tar and write the manifest
+        env:
+          TITLE: ${{ inputs.title }}
+          VERSION: ${{ inputs.version }}
+          OUTPUT: ${{ inputs.output }}
+        run: |
+          set -Eeuo pipefail
+          python3 tools/index_tar.py --title "$TITLE" --version "$VERSION" \
+            --out "$OUTPUT" $(cat urls.txt)
+          python3 - "$OUTPUT" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          print("members:", len(m["structure"]),
+                "parts:", len(m["archive_parts"]),
+                "bytes:", m["archive_bytes"])
+          PY
+
+      - name: Publish the manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          OUTPUT: ${{ inputs.output }}
+        run: |
+          set -Eeuo pipefail
+          gh release upload "$TAG" "$OUTPUT" --repo "$GITHUB_REPOSITORY" --clobber
