@@ -1,0 +1,190 @@
+name: Mirror a large file in slices
+
+# A hosted runner has ~14 GB of disk, so a 200 GB download cannot land in one
+# piece. This fetches one slice per matrix job - each job has its own disk - and
+# uploads it as a release asset, so the whole file ends up mirrored on the
+# release while only one slice is ever on disk at a time.
+#
+# The mirror.json it writes at the end lists every slice with its byte range, so
+# the file can be reassembled exactly:
+#   for part in $(jq -r '.slices[].name' mirror.json); do
+#     gh release download "$TAG" --pattern "$part" --dir out
+#   done
+#   cat out/* | ... (in the order mirror.json lists)
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'Source URL'
+        required: true
+      tag:
+        description: 'Release tag to attach the slices to'
+        required: true
+      prefix:
+        description: 'Asset name prefix'
+        required: false
+        default: 'slice'
+      total_bytes:
+        description: 'Total size in bytes (blank asks the server)'
+        required: false
+        default: ''
+      slice_mb:
+        description: 'Slice size in MiB (keep under 1900, the asset limit is 2 GiB)'
+        required: false
+        default: '1900'
+      parallel:
+        description: 'Slices fetched at once (max 20)'
+        required: false
+        default: '20'
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      total: ${{ steps.plan.outputs.total }}
+    steps:
+      - name: Work out the slices
+        id: plan
+        env:
+          URL: ${{ inputs.url }}
+          TOTAL: ${{ inputs.total_bytes }}
+          SLICE_MB: ${{ inputs.slice_mb }}
+          PREFIX: ${{ inputs.prefix }}
+        run: |
+          set -Eeuo pipefail
+          total="${TOTAL:-}"
+          if [ -z "$total" ]; then
+            total=$(curl -fsSIL --retry 3 "$URL" | tr -d '\r' | awk 'tolower($1)=="content-length:" {v=$2} END {print v}')
+          fi
+          if [ -z "$total" ] || [ "$total" = "0" ]; then
+            echo "::error::could not determine the size; pass total_bytes"
+            exit 1
+          fi
+          python3 - "$total" "$SLICE_MB" "$PREFIX" <<'PY' >> "$GITHUB_OUTPUT"
+          import sys, json
+          total = int(sys.argv[1])
+          slice_bytes = int(sys.argv[2]) * 1024 * 1024
+          prefix = sys.argv[3]
+          width = len(str((total + slice_bytes - 1) // slice_bytes))
+          entries = []
+          start = 0
+          index = 0
+          while start < total:
+              end = min(start + slice_bytes, total) - 1
+              entries.append({
+                  "index": index,
+                  "name": f"{prefix}{index:0{width}d}",
+                  "start": start,
+                  "end": end,
+                  "size": end - start + 1,
+              })
+              start = end + 1
+              index += 1
+          print(f"matrix={json.dumps({'include': entries})}")
+          print(f"total={total}")
+          print(f"# {len(entries)} slices of up to {sys.argv[2]} MiB", file=sys.stderr)
+          PY
+
+      - name: Make sure the release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -Eeuo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+              --notes "Mirrored slices - see mirror.json for the byte ranges."
+
+  fetch:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Skip if the slice is already there
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -Eeuo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+               --jq '.assets[].name' | grep -qx "$NAME"; then
+            echo "slice $NAME already uploaded"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch the slice
+        if: steps.check.outputs.skip == '0'
+        env:
+          URL: ${{ inputs.url }}
+          NAME: ${{ matrix.name }}
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+          WANT: ${{ matrix.size }}
+        run: |
+          set -Eeuo pipefail
+          for attempt in 1 2 3 4 5; do
+            curl -fsSL --retry 3 --retry-delay 2 -r "${START}-${END}" "$URL" -o "$NAME" && break
+            echo "attempt $attempt failed, retrying"
+            rm -f "$NAME"
+            sleep $((attempt * 5))
+          done
+          got=$(stat -c%s "$NAME")
+          if [ "$got" != "$WANT" ]; then
+            echo "::error::slice $NAME is $got bytes, expected $WANT"
+            exit 1
+          fi
+          echo "fetched $NAME ($got bytes)"
+
+      - name: Upload the slice
+        if: steps.check.outputs.skip == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -Eeuo pipefail
+          gh release upload "$TAG" "$NAME" --repo "$GITHUB_REPOSITORY" --clobber
+
+  manifest:
+    needs: [plan, fetch]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write mirror.json
+        env:
+          URL: ${{ inputs.url }}
+          TAG: ${{ inputs.tag }}
+          PLAN: ${{ needs.plan.outputs.matrix }}
+          TOTAL: ${{ needs.plan.outputs.total }}
+        run: |
+          set -Eeuo pipefail
+          python3 - "$PLAN" "$TOTAL" "$URL" <<'PY' > mirror.json
+          import json, sys
+          entries = json.loads(sys.argv[1])["include"]
+          total = int(sys.argv[2])
+          print(json.dumps({
+              "format": 1,
+              "source": sys.argv[3],
+              "total_bytes": total,
+              "slice_bytes": entries[0]["size"] if entries else 0,
+              "slices": [
+                  {"name": e["name"], "start": e["start"], "end": e["end"], "size": e["size"]}
+                  for e in entries
+              ],
+          }, indent=2))
+          PY
+          cat mirror.json
+          gh release upload "$TAG" mirror.json --repo "$GITHUB_REPOSITORY" --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
