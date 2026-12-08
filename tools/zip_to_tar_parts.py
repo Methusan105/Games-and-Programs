@@ -175,7 +175,7 @@ class PartWriter:
         self._open()
 
     def _open(self):
-        path = os.path.join(self.out_dir, f"{self.prefix}{self.index:04d}")
+        path = os.path.join(self.out_dir, f"{self.prefix}{self.index:03d}")
         self.handle = open(path, "wb")
         self.path = path
         self.index += 1
