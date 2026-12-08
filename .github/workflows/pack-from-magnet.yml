@@ -1,0 +1,129 @@
+name: Pack a release from a magnet link
+
+# A hosted runner has about 14 GB of free disk, so a 139 GiB torrent cannot be
+# downloaded, let alone unpacked. This does not download it either: the metadata
+# comes from the magnet, libtorrent is driven one window of pieces ahead of the
+# tar, each file is written into the tar as its pieces arrive, and the bytes are
+# punched back out of the torrent's own files the moment the tar holds them. One
+# part, one piece window and the current piece exist on disk at any moment.
+#
+# Because the tar is written in order, each member's offset is known as it is
+# written, so game_installer.json is produced in the same pass - the parts are
+# immediately installable, verifiable and one-file-repairable.
+
+on:
+  workflow_dispatch:
+    inputs:
+      magnet:
+        description: 'Magnet link to pack'
+        required: true
+      tag:
+        description: 'Release tag to publish the parts and manifest to'
+        required: true
+      title:
+        description: 'Game title recorded in the manifest'
+        required: true
+      part_mb:
+        description: 'Part size in MiB (keep under 1900, the asset limit is 2 GiB)'
+        required: false
+        default: '1900'
+      version:
+        description: 'Target version (blank for a base pack)'
+        required: false
+        default: ''
+      window:
+        description: 'Pieces pulled ahead of the tar (disk use is about window x piece size)'
+        required: false
+        default: '32'
+      peer:
+        description: 'Extra peer as host:port (blank to use DHT and the magnet trackers)'
+        required: false
+        default: ''
+      limit:
+        description: 'Stop after this many members (0 = all, for a smoke test)'
+        required: false
+        default: '0'
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libtorrent
+        run: |
+          set -Eeuo pipefail
+          python3 -m pip install --quiet --user --break-system-packages \
+            --disable-pip-version-check libtorrent ||
+            { sudo apt-get update && sudo apt-get install -y python3-libtorrent; }
+          python3 - <<'PY'
+          import libtorrent, sys
+          print("libtorrent", libtorrent.version, "on python", sys.version.split()[0])
+          PY
+
+      - name: Make room on the runner
+        run: |
+          set -Eeuo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL "${AGENT_TOOLSDIRECTORY:-/opt/empty}"
+          df -h /
+
+      - name: Make sure the release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -Eeuo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+              --notes "Packed from a magnet by the pack-from-magnet workflow."
+
+      - name: Pack the torrent into tar parts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAGNET: ${{ inputs.magnet }}
+          TITLE: ${{ inputs.title }}
+          TAG: ${{ inputs.tag }}
+          PART_MB: ${{ inputs.part_mb }}
+          VERSION: ${{ inputs.version }}
+          WINDOW: ${{ inputs.window }}
+          PEER: ${{ inputs.peer }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p parts
+          peer=()
+          if [ -n "$PEER" ]; then peer=(--peer "$PEER"); fi
+          python3 tools/magnet_to_tar_parts.py \
+            --magnet "$MAGNET" \
+            --title "$TITLE" \
+            --out-dir parts \
+            --part-mb "$PART_MB" \
+            --version "$VERSION" \
+            --window "$WINDOW" \
+            --limit "$LIMIT" \
+            --upload-tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            "${peer[@]}"
+          ls -l parts
+          df -h /
+
+      - name: Publish the manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -Eeuo pipefail
+          python3 - parts/game_installer.json <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          print("members:", len(m["structure"]),
+                "parts:", len(m["archive_parts"]),
+                "bytes:", m["archive_bytes"])
+          PY
+          gh release upload "$TAG" parts/game_installer.json \
+            --repo "$GITHUB_REPOSITORY" --clobber
