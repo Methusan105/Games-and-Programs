@@ -1,0 +1,37 @@
+name: Magnet packer self-test
+
+# Runs the packer against a torrent it creates and seeds itself, so the whole path
+# is exercised without a swarm: magnet metadata, piece window, pad files, part
+# boundaries inside a member, offsets, hole punching and the extracted result.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tools/magnet_to_tar_parts.py'
+      - 'tools/magnet_packer_selftest.py'
+      - '.github/workflows/magnet-packer-selftest.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libtorrent
+        run: |
+          set -Eeuo pipefail
+          python3 -m pip install --quiet --user --break-system-packages \
+            --disable-pip-version-check libtorrent ||
+            { sudo apt-get update && sudo apt-get install -y python3-libtorrent; }
+          python3 - <<'PY'
+          import libtorrent, sys
+          print("libtorrent", libtorrent.version, "on python", sys.version.split()[0])
+          PY
+
+      - name: Pack a synthetic torrent from its magnet
+        run: python3 tools/magnet_packer_selftest.py
