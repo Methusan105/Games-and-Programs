@@ -2,10 +2,10 @@ name: Pack a release from a magnet link
 
 # A hosted runner has about 14 GB of free disk, so a 139 GiB torrent cannot be
 # downloaded, let alone unpacked. This does not download it either: the metadata
-# comes from the magnet, libtorrent is driven one window of pieces ahead of the
-# tar, each file is written into the tar as its pieces arrive, and the bytes are
-# punched back out of the torrent's own files the moment the tar holds them. One
-# part, one piece window and the current piece exist on disk at any moment.
+# comes from the magnet, libtorrent walks the torrent in order, each file is
+# written into the tar as its pieces land, and the bytes are punched back out of
+# the torrent's own files the moment the tar holds them. One part and the region
+# between the tar and the swarm's read head exist on disk at any moment.
 #
 # Because the tar is written in order, each member's offset is known as it is
 # written, so game_installer.json is produced in the same pass - the parts are
@@ -31,10 +31,10 @@ on:
         description: 'Target version (blank for a base pack)'
         required: false
         default: ''
-      window:
-        description: 'Pieces pulled ahead of the tar (disk use is about window x piece size)'
+      min_free_mb:
+        description: 'Pause the swarm when the runner has less than this much free space (MiB)'
         required: false
-        default: '32'
+        default: '2048'
       peer:
         description: 'Extra peer as host:port (blank to use DHT and the magnet trackers)'
         required: false
@@ -90,7 +90,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           PART_MB: ${{ inputs.part_mb }}
           VERSION: ${{ inputs.version }}
-          WINDOW: ${{ inputs.window }}
+          MIN_FREE: ${{ inputs.min_free_mb }}
           PEER: ${{ inputs.peer }}
           LIMIT: ${{ inputs.limit }}
         run: |
@@ -104,7 +104,7 @@ jobs:
             --out-dir parts \
             --part-mb "$PART_MB" \
             --version "$VERSION" \
-            --window "$WINDOW" \
+            --min-free-mb "$MIN_FREE" \
             --limit "$LIMIT" \
             --upload-tag "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
