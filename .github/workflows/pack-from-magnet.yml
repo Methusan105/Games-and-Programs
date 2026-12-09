@@ -15,8 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       magnet:
-        description: 'Magnet link to pack'
-        required: true
+        description: 'Magnet link to pack (blank uses the PACK_MAGNET secret, so a tracker passkey stays out of the log)'
+        required: false
+        default: 
       tag:
         description: 'Release tag to publish the parts and manifest to'
         required: true
@@ -41,6 +42,10 @@ on:
         default: ''
       limit:
         description: 'Stop after this many members (0 = all, for a smoke test)'
+        required: false
+        default: '0'
+      verbose:
+        description: 'Print tracker replies and libtorrent alerts (for a swarm that will not start)'
         required: false
         default: '0'
 
@@ -86,16 +91,24 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MAGNET: ${{ inputs.magnet }}
+          PACK_MAGNET: ${{ secrets.PACK_MAGNET }}
           TITLE: ${{ inputs.title }}
           TAG: ${{ inputs.tag }}
           PART_MB: ${{ inputs.part_mb }}
           VERSION: ${{ inputs.version }}
           MIN_FREE: ${{ inputs.min_free_mb }}
+          VERBOSE: ${{ inputs.verbose }}
           PEER: ${{ inputs.peer }}
           LIMIT: ${{ inputs.limit }}
         run: |
           set -Eeuo pipefail
           mkdir -p parts
+          [ -n "$MAGNET" ] || MAGNET="$PACK_MAGNET"
+          if [ -z "$MAGNET" ]; then
+            echo "::error::no magnet: pass one in, or set the PACK_MAGNET secret"
+            exit 1
+          fi
+          if [ "$VERBOSE" = "1" ]; then export MAGNET_PACK_DEBUG=1; fi
           peer=()
           if [ -n "$PEER" ]; then peer=(--peer "$PEER"); fi
           python3 tools/magnet_to_tar_parts.py \

@@ -195,8 +195,9 @@ class TorrentSource:
     def __init__(self, magnet, work_dir, stall_timeout, peers, port, min_free):
         settings = {
             "user_agent": "magnet-to-tar-parts/1.0",
-            "alert_mask": int(lt.alert.category_t.all_categories) if DEBUG else categories(
+            "alert_mask": categories(
                 "error_notification", "error_notifications",
+                "tracker_notification", "tracker_notifications",
             ),
             "alert_queue_size": 512,
             "connections_limit": 256,
@@ -232,6 +233,18 @@ class TorrentSource:
             if isinstance(alert, (lt.torrent_error_alert, lt.file_error_alert)):
                 raise SystemExit(f"torrent failed: {alert.message()}")
 
+    def trackers(self):
+        """What each tracker last said, for when the magnet finds nobody."""
+        try:
+            entries = self.handle.status().trackers
+        except Exception:  # noqa: BLE001 - an older binding without the field
+            return []
+        lines = []
+        for entry in entries:
+            said = entry.message or ("no reply yet" if not entry.fails else f"{entry.fails} failures")
+            lines.append(f"    {entry.url}: {said}")
+        return lines
+
     def metadata(self, timeout):
         deadline = time.time() + timeout
         while True:
@@ -241,9 +254,11 @@ class TorrentSource:
             self._check_errors(self._alerts(1000))
             if time.time() > deadline:
                 status = self.handle.status()
+                tracked = "\n".join(self.trackers())
                 raise SystemExit(
                     f"no metadata after {timeout}s: {status.num_peers} peers, "
                     f"{status.num_seeds} seeds - is anyone seeding this magnet?"
+                    + (f"\n  trackers:\n{tracked}" if tracked else "")
                 )
 
     def free(self):
