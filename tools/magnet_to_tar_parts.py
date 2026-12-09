@@ -25,6 +25,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,14 @@ BLOCK = 512
 PUNCH_BLOCK = 4096
 RELEASE_CHUNK = 64 << 20
 HARD_FLOOR = 256 << 20
+
+
+SECRET = re.compile(r"(passkey=|key=|auth=)[^&\s)\]]+", re.IGNORECASE)
+
+
+def redact(text):
+    """Announce URLs carry a passkey, and alerts get printed."""
+    return SECRET.sub(r"\1<redacted>", str(text))
 
 
 def categories(*names):
@@ -229,7 +238,7 @@ class TorrentSource:
     def _check_errors(self, alerts):
         for alert in alerts:
             if DEBUG:
-                print(f"  {type(alert).__name__}: {alert.message()}", file=sys.stderr)
+                print(f"  {type(alert).__name__}: {redact(alert.message())}", file=sys.stderr)
             if isinstance(alert, (lt.torrent_error_alert, lt.file_error_alert)):
                 raise SystemExit(f"torrent failed: {alert.message()}")
 
@@ -242,7 +251,7 @@ class TorrentSource:
         lines = []
         for entry in entries:
             said = entry.message or ("no reply yet" if not entry.fails else f"{entry.fails} failures")
-            lines.append(f"    {entry.url}: {said}")
+            lines.append(f"    {redact(entry.url)}: {redact(said)}")
         return lines
 
     def metadata(self, timeout):
